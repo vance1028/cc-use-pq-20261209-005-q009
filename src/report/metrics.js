@@ -123,7 +123,7 @@ function greatestCommonDivisor(left, right) {
   return a;
 }
 
-function meanDifference(before, after, field) {
+export function meanDifference(before, after, field) {
   const baseCount = BigInt(before.complete);
   const candidateCount = BigInt(after.complete);
   const num = BigInt(after[field]) * baseCount - BigInt(before[field]) * candidateCount;

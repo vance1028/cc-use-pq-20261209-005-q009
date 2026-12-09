@@ -1,10 +1,13 @@
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { messageFor, requireEvidence } from './errors.js';
-import { compare, ingest } from './lab.js';
+import { compare, dispatch, ingest } from './lab.js';
 import { audit } from './report/audit.js';
 import { Archive } from './report/archive.js';
 import { pageOf, summaryOf } from './report/query.js';
+import { readBundle } from './disclosure/bundle.js';
+import { review } from './disclosure/review.js';
+import { compareDisclosures } from './disclosure/compare.js';
 
 const HELP = [
   'Lensline archives and compares local ELF capture evidence.',
@@ -14,6 +17,10 @@ const HELP = [
   '  read --store DIR --session ID --view calls|mappings|diagnostics [--lane N] [--after SEQ] [--limit N]',
   '  verify --store DIR --session ID [--expect SHA256] [--capture FILE --catalog FILE]',
   '  compare --store DIR --baseline ID --candidate ID',
+  '  dispatch --store DIR --session ID --out DIR --component NAME [--component NAME ...] \\',
+  '           --from-ns N --to-ns N [--page-size N]',
+  '  review --bundle DIR [--expect SHA256]',
+  '  contrast --baseline-bundle DIR --candidate-bundle DIR',
 ].join('\n');
 
 const REQUIRED = {
@@ -23,17 +30,27 @@ const REQUIRED = {
   read: ['store', 'session', 'view'],
   verify: ['store', 'session'],
   compare: ['store', 'baseline', 'candidate'],
+  dispatch: ['store', 'session', 'out', 'component', 'from-ns', 'to-ns'],
+  review: ['bundle'],
+  contrast: ['baseline-bundle', 'candidate-bundle'],
 };
 
 const OPTIONAL = {
   read: ['lane', 'after', 'limit'],
   verify: ['expect', 'capture', 'catalog'],
+  dispatch: ['page-size'],
+  review: ['expect'],
 };
+
+const MULTIPLE = new Set(['component']);
 
 function argsFor(command, args) {
   requireEvidence(Object.hasOwn(REQUIRED, command), 'ARGUMENTS', 'Unknown command');
   const allowed = [...REQUIRED[command], ...(OPTIONAL[command] ?? [])];
-  const options = Object.fromEntries(allowed.map(key => [key, { type: 'string' }]));
+  const options = Object.fromEntries(allowed.map(key => [
+    key,
+    { type: 'string', multiple: MULTIPLE.has(key) },
+  ]));
   let parsed;
   try {
     parsed = parseArgs({ args, options, strict: true, tokens: true });
@@ -42,7 +59,10 @@ function argsFor(command, args) {
   }
   const seen = new Set();
   for (const token of parsed.tokens) {
-    requireEvidence(!seen.has(token.name), 'ARGUMENTS', 'Repeated option --' + token.name);
+    if (token.kind !== 'option') continue;
+    if (!MULTIPLE.has(token.name)) {
+      requireEvidence(!seen.has(token.name), 'ARGUMENTS', 'Repeated option --' + token.name);
+    }
     seen.add(token.name);
   }
   for (const key of REQUIRED[command]) {
@@ -79,6 +99,24 @@ export async function run(args) {
       return audit(archive, options.session, options);
     case 'compare':
       return compare(archive, options.baseline, options.candidate);
+    case 'dispatch':
+      return dispatch(archive, {
+        session: options.session,
+        out: options.out,
+        components: options.component,
+        'from-ns': options['from-ns'],
+        'to-ns': options['to-ns'],
+        pageSize: optionalInteger(options, 'page-size'),
+      });
+    case 'review':
+      return review(options.bundle, { expect: options.expect });
+    case 'contrast': {
+      const [baseline, candidate] = await Promise.all([
+        readBundle(options['baseline-bundle']),
+        readBundle(options['candidate-bundle']),
+      ]);
+      return compareDisclosures(baseline, candidate);
+    }
   }
 }
 

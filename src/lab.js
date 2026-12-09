@@ -6,6 +6,8 @@ import { COMPONENT, loadCatalog } from './elf/catalog.js';
 import { requireEvidence } from './errors.js';
 import { Replay } from './replay/calls.js';
 import { compareReports, projectMetrics } from './report/metrics.js';
+import { writeBundle } from './disclosure/bundle.js';
+import { authorizeRequest, buildDisclosure } from './disclosure/redact.js';
 
 export async function analyze({ capture, catalog, workload }) {
   requireEvidence(typeof workload === 'string' && COMPONENT.test(workload), 'WORKLOAD', 'Invalid workload identifier');
@@ -39,5 +41,28 @@ export async function compare(archive, baseline, candidate) {
     baselineDigest: left.digest,
     candidateDigest: right.digest,
     ...compareReports(left.report, right.report),
+  };
+}
+
+export async function dispatch(archive, request) {
+  const components = request.components;
+  const pageSize = request.pageSize ?? 50;
+  requireEvidence(
+    Number.isSafeInteger(pageSize) && pageSize >= 1 && pageSize <= 500,
+    'DISCLOSURE_FORMAT', 'Disclosure page size must be between 1 and 500',
+  );
+  const sealed = await archive.read(request.session);
+  const authorization = authorizeRequest(components, sealed.report, request);
+  const disclosure = buildDisclosure(sealed.report, sealed.digest, authorization, pageSize);
+  const receipt = await writeBundle(request.out, disclosure);
+  return {
+    session: sealed.report.evidence.session,
+    sourceDigest: sealed.digest,
+    authorization,
+    envelopeDigest: receipt.digest,
+    pages: receipt.pages,
+    totalCalls: disclosure.body.manifest.totalCalls,
+    redaction: disclosure.body.redaction,
+    out: receipt.root,
   };
 }

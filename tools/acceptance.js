@@ -13,6 +13,9 @@ const gap = '3'.repeat(32);
 const cli = (command, ...args) => JSON.parse(execFileSync(
   process.execPath, ['src/main.js', command, '--store', store, ...args], { encoding: 'utf8' },
 ));
+const cliRaw = (command, ...args) => JSON.parse(execFileSync(
+  process.execPath, ['src/main.js', command, ...args], { encoding: 'utf8' },
+));
 const intake = input => [
   '--capture', input.capture, '--catalog', input.catalog, '--workload', input.workload,
 ];
@@ -67,6 +70,47 @@ try {
   assert.equal(JSON.parse(rejected.stderr).code, 'TRUNCATED');
   assert.deepEqual(cli('list').sessions, [goodA, goodB, gap]);
 
+  const windowOf = recorded => ({
+    from: recorded.events[1].time.toString(),
+    to: (recorded.events.at(-1).time + 1000n).toString(),
+  });
+  const bundleA = join(root, 'bundle-a');
+  const bundleB = join(root, 'bundle-b');
+  const dispatchArgs = (session, out, window) => [
+    'dispatch', '--store', store, '--session', session, '--out', out,
+    '--component', 'mean-probe', '--from-ns', window.from, '--to-ns', window.to,
+  ];
+  const disclosureA = JSON.parse(spawnSync(process.execPath, [
+    'src/main.js', ...dispatchArgs(goodA, bundleA, windowOf(baseline)),
+  ], { encoding: 'utf8' }).stdout);
+  JSON.parse(spawnSync(process.execPath, [
+    'src/main.js', ...dispatchArgs(goodB, bundleB, windowOf(candidate)),
+  ], { encoding: 'utf8' }).stdout);
+  const reviewed = cliRaw('review', '--bundle', bundleA, '--expect', disclosureA.envelopeDigest);
+  assert.equal(reviewed.status, 'verified-disclosure');
+  assert.equal(reviewed.receiptMatched, true);
+  assert.equal(reviewed.sourceDigest, first.digest);
+  assert.ok(reviewed.verifiedPages.length >= 1);
+  const envelopeText = await readFile(join(bundleA, 'envelope.json'), 'utf8');
+  assert.ok(!/0x[0-9a-f]+/u.test(envelopeText), 'disclosure envelope must not contain addresses');
+  assert.ok(!envelopeText.includes('"pc"') && !envelopeText.includes('"bias"'));
+
+  const tampered = join(root, 'bundle-tampered');
+  spawnSync('cp', ['-r', bundleA, tampered]);
+  const pagePath = join(tampered, 'page-001.json');
+  const page = JSON.parse(await readFile(pagePath, 'utf8'));
+  page.items[0].symbol = 'renamed_symbol';
+  await writeFile(pagePath, JSON.stringify(page));
+  const damagedReview = cliRaw('review', '--bundle', tampered);
+  assert.equal(damagedReview.status, 'disclosure-damaged');
+  assert.deepEqual(damagedReview.damagedPages.map(row => row.page), [1]);
+
+  const disclosureCompare = cliRaw('contrast', '--baseline-bundle', bundleA, '--candidate-bundle', bundleB);
+  assert.equal(disclosureCompare.scope.limited, true);
+  assert.equal(disclosureCompare.scope.sameWindow, false);
+  assert.ok(disclosureCompare.groups.length >= 1);
+  assert.ok(disclosureCompare.groups.every(group => !Object.hasOwn(group, 'meanInclusiveDelta')));
+
   process.stdout.write(JSON.stringify({
     versions: workload.variants.map(variant => variant.digest),
     symbols: validComparison.groups.map(group => group.symbol),
@@ -77,6 +121,11 @@ try {
     suppressedComparisons: qualifiedComparison.groups.length,
     retryDigestMatched: retry.digest === first.digest,
     truncatedRejected: JSON.parse(rejected.stderr).code,
+    disclosurePages: disclosureA.pages,
+    disclosureCalls: disclosureA.totalCalls,
+    disclosureReview: reviewed.status,
+    tamperLocalized: damagedReview.damagedPages,
+    disclosureContrastGroups: disclosureCompare.groups.map(group => group.status),
   }) + '\n');
 } finally {
   await rm(root, { recursive: true, force: true });
